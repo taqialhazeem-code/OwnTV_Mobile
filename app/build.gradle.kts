@@ -212,6 +212,12 @@ baselineProfile {
     mergeIntoMain = true
 }
 
+// AGP 9.4 / Compose compiler 2.4.20 release builds fail on GitHub runners trying to fetch
+// org.jetbrains.kotlin:compose-group-mapping:2.4.20 for configuration cache; skip the optional mapping file.
+composeCompiler {
+    includeComposeMappingFile.set(false)
+}
+
 // --- hardcoded-literal gate ----------------------------------------------------------------
 //
 // The same check CI runs, moved onto the developer's own machine. CI is still the enforcing gate —
