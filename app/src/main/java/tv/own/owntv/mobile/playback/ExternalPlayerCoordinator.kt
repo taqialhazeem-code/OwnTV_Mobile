@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
@@ -13,6 +14,7 @@ import androidx.core.net.toUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -149,6 +151,18 @@ class ExternalPlayerCoordinator(
         autoAdvanceOnComplete = false,
     )
 
+    fun onHostResumed() {
+        if (!hasPending()) return
+        scope.launch {
+            // Give onActivityResult a brief window to deliver the exact player timestamp first.
+            delay(RESULT_GRACE_MS)
+            val pending = consumePending() ?: return@launch
+            val estimated = estimateElapsedOutcome(pending) ?: return@launch
+            Log.d(TAG, "onHostResumed fallback item=${pending.mediaType}:${pending.itemId} pos=${estimated.positionMs}")
+            persistOutcome(pending, estimated)
+        }
+    }
+
     fun onActivityResult(resultCode: Int, data: Intent?) {
         val pending = consumePending() ?: return
         val outcome = ExternalPlayerResultParser.parseActivityResult(
@@ -157,44 +171,62 @@ class ExternalPlayerCoordinator(
             fallbackDurationMs = pending.fallbackDurationMs,
         )
         Log.d(TAG, "onActivityResult item=${pending.mediaType}:${pending.itemId} outcome=$outcome")
-        if (outcome is ExternalPlayerOutcome.CancelledOrUnknown) return
+        val effectiveOutcome = if (outcome is ExternalPlayerOutcome.CancelledOrUnknown) {
+            estimateElapsedOutcome(pending) ?: return
+        } else {
+            outcome
+        }
 
         scope.launch {
-            val activePid = currentProfileId()
-            if (activePid != pending.profileId) {
-                Log.d(TAG, "skip saving external progress: profile changed ($activePid != ${pending.profileId})")
-                return@launch
-            }
-            val (pos, dur) = when (outcome) {
-                is ExternalPlayerOutcome.Completed -> 1L to 1L
-                is ExternalPlayerOutcome.Progress -> outcome.positionMs to outcome.durationMs
-                is ExternalPlayerOutcome.CancelledOrUnknown -> return@launch
-            }
-            runCatching {
-                progressDao.save(
-                    PlaybackProgressEntity(
-                        profileId = pending.profileId,
-                        mediaType = pending.mediaType,
-                        itemId = pending.itemId,
-                        positionMs = pos,
-                        durationMs = dur,
-                    ),
-                )
-            }.onFailure { t ->
-                Log.w(TAG, "failed saving external progress item=${pending.itemId}", t)
-            }
+            persistOutcome(pending, effectiveOutcome)
+        }
+    }
 
-            recordHistory(pending.profileId, pending.mediaType, pending.itemId, pending.seriesId)
-            _progressUpdates.tryEmit(Unit)
+    private fun estimateElapsedOutcome(pending: PendingExternalPlayback): ExternalPlayerOutcome.Progress? =
+        ExternalPlayerResultParser.estimateOnAbandon(
+            startPositionMs = pending.startPositionMs,
+            launchedAtUptimeMs = pending.launchedAtUptimeMs,
+            nowUptimeMs = SystemClock.uptimeMillis(),
+            launchedAtEpochMs = pending.launchedAtEpochMs,
+            nowEpochMs = System.currentTimeMillis(),
+            fallbackDurationMs = pending.fallbackDurationMs,
+        )
 
-            if (outcome is ExternalPlayerOutcome.Completed &&
-                pending.autoAdvanceOnComplete &&
-                pending.mediaType == MediaType.EPISODE &&
-                pending.seriesId != null &&
-                runCatching { settings.autoPlayNext.first() }.getOrDefault(false)
-            ) {
-                launchNextEpisode(pending.profileId, pending.seriesId, pending.itemId)
-            }
+    private suspend fun persistOutcome(pending: PendingExternalPlayback, outcome: ExternalPlayerOutcome) {
+        val activePid = currentProfileId()
+        if (activePid != pending.profileId) {
+            Log.d(TAG, "skip saving external progress: profile changed ($activePid != ${pending.profileId})")
+            return
+        }
+        val (pos, dur) = when (outcome) {
+            is ExternalPlayerOutcome.Completed -> 1L to 1L
+            is ExternalPlayerOutcome.Progress -> outcome.positionMs to outcome.durationMs
+            is ExternalPlayerOutcome.CancelledOrUnknown -> return
+        }
+        runCatching {
+            progressDao.save(
+                PlaybackProgressEntity(
+                    profileId = pending.profileId,
+                    mediaType = pending.mediaType,
+                    itemId = pending.itemId,
+                    positionMs = pos,
+                    durationMs = dur,
+                ),
+            )
+        }.onFailure { t ->
+            Log.w(TAG, "failed saving external progress item=${pending.itemId}", t)
+        }
+
+        recordHistory(pending.profileId, pending.mediaType, pending.itemId, pending.seriesId)
+        _progressUpdates.tryEmit(Unit)
+
+        if (outcome is ExternalPlayerOutcome.Completed &&
+            pending.autoAdvanceOnComplete &&
+            pending.mediaType == MediaType.EPISODE &&
+            pending.seriesId != null &&
+            runCatching { settings.autoPlayNext.first() }.getOrDefault(false)
+        ) {
+            launchNextEpisode(pending.profileId, pending.seriesId, pending.itemId)
         }
     }
 
@@ -219,7 +251,13 @@ class ExternalPlayerCoordinator(
             clearPending()
             return false
         }
-        savePending(pending)
+        savePending(
+            pending?.copy(
+                startPositionMs = startPositionMs,
+                launchedAtUptimeMs = SystemClock.uptimeMillis(),
+                launchedAtEpochMs = System.currentTimeMillis(),
+            ),
+        )
         val launched = withContext(Dispatchers.Main) {
             runCatching {
                 launcher.launch(intent)
@@ -407,6 +445,9 @@ class ExternalPlayerCoordinator(
         return inMemory ?: PendingExternalPlayback.deserialize(stored)
     }
 
+    private fun hasPending(): Boolean =
+        pendingPlayback != null || prefs.contains(KEY_PENDING)
+
     private fun clearPending() {
         savePending(null)
     }
@@ -421,6 +462,7 @@ class ExternalPlayerCoordinator(
         const val PREFS_NAME = "owntv_mobile_external_player_pending"
         const val KEY_PENDING = "pending_playback"
         const val CONTENT_SCHEME = "content"
+        const val RESULT_GRACE_MS = 500L
         val NETWORK_SCHEMES = setOf("http", "https", "rtsp", "rtmp", "udp", "mms")
     }
 }
