@@ -360,6 +360,7 @@ open class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         wasInPipWindow = false
+        externalPlayerCoordinator.onHostResumed()
     }
 
     override fun onStart() {

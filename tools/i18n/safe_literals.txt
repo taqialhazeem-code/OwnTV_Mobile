@@ -68,6 +68,7 @@
 1	file-path	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	mp4
 1	file-path	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	mts
 1	log	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	onActivityResult item=${pending.mediaType}:${pending.itemId} outcome=$outcome
+1	log	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	onHostResumed fallback item=${pending.mediaType}:${pending.itemId} pos=${estimated.positionMs}
 1	preference-key	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	owntv_mobile_external_player_pending
 1	preference-key	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	pending_playback
 1	protocol	app/src/main/java/tv/own/owntv/mobile/playback/ExternalPlayerCoordinator.kt	position
