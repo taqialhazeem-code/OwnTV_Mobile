@@ -63,8 +63,14 @@ open class MainActivity : FragmentActivity() {
     private val settings: SettingsRepository by inject()
     private val autoRefresh: tv.own.owntv.core.sync.AutoRefresh by inject()
     private val vodTuner: tv.own.owntv.mobile.ui.screens.library.VodTuner by inject()
+    private val externalPlayerCoordinator: tv.own.owntv.mobile.playback.ExternalPlayerCoordinator by inject()
     private val relock: tv.own.owntv.core.categorylock.CategoryRelock by inject()
     private val sealedHost: tv.own.owntv.mobile.ui.categorylock.SealedPlaybackHost by inject()
+
+    private val externalPlayerResultLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            externalPlayerCoordinator.onActivityResult(result.resultCode, result.data)
+        }
 
     /**
      * The engine actually holding the stream — mpv for a film, a download or a recording, ExoPlayer
@@ -131,6 +137,7 @@ open class MainActivity : FragmentActivity() {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        externalPlayerCoordinator.attachHost(externalPlayerResultLauncher)
         askForNotifications()
         // Turning Sports goal alerts on asks here (core calls it; only an activity can ask).
         tv.own.owntv.core.sports.MatchAlertHost.requestNotificationPermission = askPermission
@@ -342,6 +349,7 @@ open class MainActivity : FragmentActivity() {
 
     /** The permission hook holds this activity; let it go unless a newer activity has already set its own. */
     override fun onDestroy() {
+        externalPlayerCoordinator.detachHost(externalPlayerResultLauncher)
         if (tv.own.owntv.core.sports.MatchAlertHost.requestNotificationPermission === askPermission) {
             tv.own.owntv.core.sports.MatchAlertHost.requestNotificationPermission = null
         }

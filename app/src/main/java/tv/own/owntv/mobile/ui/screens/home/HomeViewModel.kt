@@ -79,6 +79,7 @@ class HomeViewModel(
     private val categoryDao: CategoryDao,
     private val customize: CustomizationStore,
     libraryLoading: LibraryLoading,
+    private val externalPlayerCoordinator: tv.own.owntv.mobile.playback.ExternalPlayerCoordinator,
 ) : ViewModel() {
 
     /** Titles stored so far while one of this profile's playlists still loads after setup; 0 once none does. */
@@ -146,6 +147,11 @@ class HomeViewModel(
                     if (pid != null && pid == lastProfile) reloads.tryEmit(Unit)
                     lastProfile = pid
                 }
+        }
+        viewModelScope.launch {
+            externalPlayerCoordinator.progressUpdates.collect {
+                reloads.tryEmit(Unit)
+            }
         }
     }
 
