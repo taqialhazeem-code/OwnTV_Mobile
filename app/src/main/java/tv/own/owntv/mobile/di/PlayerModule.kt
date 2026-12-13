@@ -6,6 +6,7 @@ import org.koin.dsl.module
 import tv.own.owntv.core.subtitles.SubtitleController
 import tv.own.owntv.mobile.cast.CastController
 import tv.own.owntv.mobile.playback.DataSaverGate
+import tv.own.owntv.mobile.playback.ExternalPlayerCoordinator
 import tv.own.owntv.mobile.playback.PipController
 import tv.own.owntv.mobile.ui.player.FolderSubtitleViewModel
 import tv.own.owntv.mobile.ui.player.SubtitleSearchViewModel
@@ -58,6 +59,21 @@ val playerModule = module {
     single { PipController() }
     // Asked by both tuners before a stream opens, so Data saver refuses in one place rather than two.
     single { DataSaverGate(context = androidContext(), settings = get(), localeStore = get()) }
+    single {
+        ExternalPlayerCoordinator(
+            context = androidContext(),
+            fallbackLauncher = get(),
+            progressDao = get(),
+            historyDao = get(),
+            seriesDao = get(),
+            sourceDao = get(),
+            categoryDao = get(),
+            profileDao = get(),
+            customize = get(),
+            settings = get(),
+            streamUrlResolver = get(),
+        )
+    }
     // Audio focus and the system media session. Both arguments differ from the television's defaults
     // for the same reason: this is a phone. A call PAUSES the film rather than playing it quietly
     // under the caller, and unplugging headphones stops it instead of switching to the loudspeaker.

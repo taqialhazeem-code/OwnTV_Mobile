@@ -104,6 +104,7 @@ class VodTuner(
     private val settings: SettingsRepository,
     private val streamUrlResolver: StreamUrlResolver,
     private val externalPlayerLauncher: ExternalPlayerLauncher,
+    private val externalPlayerCoordinator: tv.own.owntv.mobile.playback.ExternalPlayerCoordinator,
     private val subtitleController: SubtitleController,
     private val metadata: MetadataRepository,
     private val session: PlaybackSession,
@@ -219,7 +220,18 @@ class VodTuner(
         // A protected item cannot go to an external player: no intent extra carries a licence
         // URL, so the other app would open it and fail on the first segment.
         if (settings.externalPlayerMovies.first() && movie.drmConfig == null) {
-            return handOver(movie.name, source, movie.streamUrl, movie.httpHeaders, pid, MediaType.MOVIE, movie.id, startPositionMs)
+            return handOver(
+                title = movie.name,
+                subtitle = null,
+                source = source,
+                streamUrl = movie.streamUrl,
+                httpHeaders = movie.httpHeaders,
+                profileId = pid,
+                mediaType = MediaType.MOVIE,
+                itemId = movie.id,
+                startPositionMs = startPositionMs,
+                fallbackDurationMs = movie.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L,
+            )
         }
 
         if (!dataSaver.allowsStreaming()) return false
@@ -282,7 +294,20 @@ class VodTuner(
         val subtitle = episodeLabel(episode)
 
         if (settings.externalPlayerSeries.first() && episode.drmConfig == null) {
-            return handOver(title, source, episode.streamUrl, episode.httpHeaders, pid, MediaType.EPISODE, episode.id, startPositionMs)
+            return handOver(
+                title = title,
+                subtitle = subtitle,
+                source = source,
+                streamUrl = episode.streamUrl,
+                httpHeaders = episode.httpHeaders,
+                profileId = pid,
+                mediaType = MediaType.EPISODE,
+                itemId = episode.id,
+                startPositionMs = startPositionMs,
+                seriesId = show.id,
+                fallbackDurationMs = episode.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L,
+                autoAdvanceOnComplete = true,
+            )
         }
 
         if (!dataSaver.allowsStreaming()) return false
@@ -377,7 +402,19 @@ class VodTuner(
         val category = downloadCategory(mediaType, itemId)
         if (!downloadAllowed(category, pid)) return false
         if (settings.externalPlayerFor(mediaType).first()) {
-            externalPlayerLauncher.launch(filePath, title)
+            val resumePos = withContext(Dispatchers.IO) { progressDao.get(pid, mediaType, itemId)?.positionMs ?: 0L }
+            val (seriesId, durationMs) = externalDownloadMeta(mediaType, itemId)
+            externalPlayerCoordinator.launchDownload(
+                mediaType = mediaType,
+                itemId = itemId,
+                seriesId = seriesId,
+                filePath = filePath,
+                title = title,
+                profileId = pid,
+                startPositionMs = resumePos,
+                fallbackDurationMs = durationMs,
+            )
+            recordHistory(pid, mediaType, itemId, seriesId)
             return false
         }
         saveProgress()
@@ -488,7 +525,18 @@ class VodTuner(
         val pid = currentProfileId() ?: return false
         if (!allows(pid, movie.categoryId)) return false
         val source = withContext(Dispatchers.IO) { sourceDao.getById(movie.sourceId) }
-        return handOver(movie.name, source, movie.streamUrl, movie.httpHeaders, pid, MediaType.MOVIE, movie.id, savedPositionMs(pid, MediaType.MOVIE, movie.id))
+        return handOver(
+            title = movie.name,
+            subtitle = null,
+            source = source,
+            streamUrl = movie.streamUrl,
+            httpHeaders = movie.httpHeaders,
+            profileId = pid,
+            mediaType = MediaType.MOVIE,
+            itemId = movie.id,
+            startPositionMs = savedPositionMs(pid, MediaType.MOVIE, movie.id),
+            fallbackDurationMs = movie.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L,
+        )
     }
 
     /** [playExternal] for an episode of [show]. */
@@ -496,7 +544,20 @@ class VodTuner(
         val pid = currentProfileId() ?: return false
         if (!allows(pid, show.categoryId)) return false
         val source = withContext(Dispatchers.IO) { sourceDao.getById(show.sourceId) }
-        return handOver(show.name, source, episode.streamUrl, episode.httpHeaders, pid, MediaType.EPISODE, episode.id, savedPositionMs(pid, MediaType.EPISODE, episode.id))
+        return handOver(
+            title = show.name,
+            subtitle = episodeLabel(episode),
+            source = source,
+            streamUrl = episode.streamUrl,
+            httpHeaders = episode.httpHeaders,
+            profileId = pid,
+            mediaType = MediaType.EPISODE,
+            itemId = episode.id,
+            startPositionMs = savedPositionMs(pid, MediaType.EPISODE, episode.id),
+            seriesId = show.id,
+            fallbackDurationMs = episode.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L,
+            autoAdvanceOnComplete = settings.externalPlayerSeries.first(),
+        )
     }
 
     private suspend fun savedPositionMs(profileId: Long, mediaType: MediaType, itemId: Long): Long =
@@ -574,13 +635,16 @@ class VodTuner(
         PlaybackService.start(context)
         playingProfileId = profileId
         _playing.value = what
-        recordHistory(profileId, what.mediaType, what.itemId)
+        recordHistory(profileId, what.mediaType, what.itemId, what.seriesId)
     }
 
-    private suspend fun recordHistory(profileId: Long, mediaType: MediaType, itemId: Long) {
+    private suspend fun recordHistory(profileId: Long, mediaType: MediaType, itemId: Long, seriesId: Long? = null) {
         runCatching {
             withContext(Dispatchers.IO) {
                 historyDao.record(WatchHistoryEntity(profileId = profileId, mediaType = mediaType, itemId = itemId))
+                if (mediaType == MediaType.EPISODE && seriesId != null) {
+                    historyDao.record(WatchHistoryEntity(profileId = profileId, mediaType = MediaType.SERIES, itemId = seriesId))
+                }
             }
         }
     }
@@ -596,6 +660,7 @@ class VodTuner(
 
     private suspend fun handOver(
         title: String,
+        subtitle: String?,
         source: SourceEntity?,
         streamUrl: String,
         httpHeaders: String?,
@@ -603,22 +668,39 @@ class VodTuner(
         mediaType: MediaType,
         itemId: Long,
         startPositionMs: Long,
+        seriesId: Long? = null,
+        fallbackDurationMs: Long = 0L,
+        autoAdvanceOnComplete: Boolean = false,
     ): Boolean {
         val url = resolve(source, streamUrl) ?: return false
-        externalPlayerLauncher.launch(
+        externalPlayerCoordinator.launchVod(
             url = url,
             title = title,
+            subtitle = subtitle,
             userAgent = source?.userAgent,
             httpHeaders = SourceOverrides.headersWithReferer(httpHeaders, source),
             startPositionMs = startPositionMs,
+            profileId = profileId,
+            mediaType = mediaType,
+            itemId = itemId,
+            seriesId = seriesId,
+            fallbackDurationMs = fallbackDurationMs,
+            autoAdvanceOnComplete = autoAdvanceOnComplete,
         )
-        runCatching {
-            withContext(Dispatchers.IO) {
-                historyDao.record(WatchHistoryEntity(profileId = profileId, mediaType = mediaType, itemId = itemId))
-            }
-        }
+        recordHistory(profileId, mediaType, itemId, seriesId)
         return false
     }
+
+    private suspend fun externalDownloadMeta(mediaType: MediaType, itemId: Long): Pair<Long?, Long> =
+        withContext(Dispatchers.IO) {
+            when (mediaType) {
+                MediaType.MOVIE -> null to (movieDao.getById(itemId)?.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L)
+                MediaType.EPISODE -> seriesDao.getEpisodeById(itemId)?.let { ep ->
+                    ep.seriesId to (ep.durationSecs?.takeIf { it > 0 }?.times(1000L) ?: 0L)
+                } ?: (null to 0L)
+                else -> null to 0L
+            }
+        }
 
     /** Stalker mints a play URL per open; the stored "URL" is a portal command until then. */
     private suspend fun resolve(source: SourceEntity?, streamUrl: String): String? =
